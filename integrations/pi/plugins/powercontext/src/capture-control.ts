@@ -21,30 +21,27 @@ export interface CapturePauseController {
   /** Clears the session pause; returns true if the session was previously paused. */
   resume: (sessionId?: string) => boolean
   /**
-   * Snapshots the session's pause state when Pi receives user input, before
-   * automatic compaction or other pre-turn work can delay `before_agent_start`.
+   * Snapshots the session's pause state when Pi receives an idle user input,
+   * before automatic compaction or other pre-turn work can delay
+   * `before_agent_start`. Any unconsumed snapshot from an earlier input (such
+   * as one handled by another input hook) is superseded immediately so it
+   * cannot donate its decision to a later identical or template-expanded prompt.
    */
-  recordInput?: (sessionId: string | undefined, text: string) => void
+  recordInput?: (sessionId: string | undefined) => void
   /**
-   * Consumes the snapshotted pause state for the matching pending input, or
-   * falls back to the current session pause state when no input was recorded.
+   * Consumes the latest snapshotted pause state for the session, or falls back
+   * to the current session pause state when no input snapshot is pending.
    */
-  consumeInputPaused?: (sessionId: string | undefined, prompt: string) => boolean
-  /** Drops pending input snapshots for a session without altering its pause state. */
+  consumeInputPaused?: (sessionId: string | undefined) => boolean
+  /** Drops any pending input snapshot for a session without altering its pause state. */
   clearPendingInputs?: (sessionId?: string) => void
-  /** Drops per-session pause state and pending input snapshots when a session shuts down. */
+  /** Drops per-session pause state and any pending input snapshot when a session shuts down. */
   clear?: (sessionId?: string) => void
 }
 
-interface PendingInputDecision {
-  text: string
-  paused: boolean
-}
-
 const DEFAULT_SESSION_KEY = '__default__'
-const MAX_PENDING_INPUTS_PER_SESSION = 32
 const PROCESS_PAUSED_SESSIONS_KEY = Symbol.for('powercontext.pi.capturePause.pausedSessions')
-const PROCESS_PENDING_INPUTS_KEY = Symbol.for('powercontext.pi.capturePause.pendingInputs')
+const PROCESS_PENDING_INPUTS_KEY = Symbol.for('powercontext.pi.capturePause.pendingInput')
 
 function normalizeSessionKey(sessionId?: string): string {
   const trimmed = sessionId?.trim()
@@ -62,20 +59,20 @@ function getProcessPausedSessions(): Set<string> {
   return created
 }
 
-function getProcessPendingInputs(): Map<string, PendingInputDecision[]> {
+function getProcessPendingInputs(): Map<string, boolean> {
   const store = globalThis as Record<symbol, unknown>
   const existing = store[PROCESS_PENDING_INPUTS_KEY]
   if (existing instanceof Map) {
-    return existing as Map<string, PendingInputDecision[]>
+    return existing as Map<string, boolean>
   }
-  const created = new Map<string, PendingInputDecision[]>()
+  const created = new Map<string, boolean>()
   store[PROCESS_PENDING_INPUTS_KEY] = created
   return created
 }
 
 export function createCapturePauseController(
   pausedSessions: Set<string> = new Set<string>(),
-  pendingInputs: Map<string, PendingInputDecision[]> = new Map<string, PendingInputDecision[]>(),
+  pendingInputs: Map<string, boolean> = new Map<string, boolean>(),
 ): CapturePauseController {
   return {
     isPaused(sessionId?: string): boolean {
@@ -91,34 +88,18 @@ export function createCapturePauseController(
       const key = normalizeSessionKey(sessionId)
       return pausedSessions.delete(key)
     },
-    recordInput(sessionId: string | undefined, text: string): void {
+    recordInput(sessionId: string | undefined): void {
       const key = normalizeSessionKey(sessionId)
-      const queue = pendingInputs.get(key) ?? []
-      queue.push({ text: text.trim(), paused: pausedSessions.has(key) })
-      if (queue.length > MAX_PENDING_INPUTS_PER_SESSION) {
-        queue.splice(0, queue.length - MAX_PENDING_INPUTS_PER_SESSION)
-      }
-      pendingInputs.set(key, queue)
+      pendingInputs.set(key, pausedSessions.has(key))
     },
-    consumeInputPaused(sessionId: string | undefined, prompt: string): boolean {
+    consumeInputPaused(sessionId: string | undefined): boolean {
       const key = normalizeSessionKey(sessionId)
-      const queue = pendingInputs.get(key)
-      if (!queue || queue.length === 0) {
+      const pending = pendingInputs.get(key)
+      if (pending === undefined) {
         return pausedSessions.has(key)
       }
-      const normalizedPrompt = prompt.trim()
-      const matchIndex = queue.findIndex((entry) => entry.text === normalizedPrompt)
-      if (matchIndex !== -1) {
-        const matched = queue[matchIndex]!
-        queue.splice(0, matchIndex + 1)
-        if (queue.length === 0) {
-          pendingInputs.delete(key)
-        }
-        return matched.paused
-      }
-      const latest = queue[queue.length - 1]!
       pendingInputs.delete(key)
-      return latest.paused
+      return pending
     },
     clearPendingInputs(sessionId?: string): void {
       pendingInputs.delete(normalizeSessionKey(sessionId))

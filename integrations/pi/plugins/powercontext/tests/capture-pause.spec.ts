@@ -696,4 +696,90 @@ describe('Pi automatic capture pause and resume', () => {
     await beforeStart({ prompt: 'turn C after resume', systemPrompt: 'Base' }, ctx)
     expect(captured).toEqual(['turn A before pause', 'turn C after resume'])
   })
+
+  it('prevents a handled active input from donating its capture decision to a later paused template-expanded or identical prompt', async () => {
+    const capturedSources: Array<Record<string, unknown>> = []
+    const flushCalls: Array<Record<string, unknown>> = []
+    let nextPosition = 0
+
+    const server = createServer(async (request, response) => {
+      const body = await readJsonBody(request)
+      if (request.url === '/v1/scope-bindings/resolve') {
+        writeJson(response, 200, { scope_id: 'project:handled-template' })
+        return
+      }
+      if (request.url === '/v1/context/prepare') {
+        writeJson(response, 200, {
+          schema: 'powercontext.prepared-context.v1',
+          status: 'empty',
+          content: null,
+          content_bytes: 0,
+        })
+        return
+      }
+      if (request.url === '/v1/sources/content') {
+        capturedSources.push(body)
+        nextPosition += 1
+        writeJson(response, 202, { status: 'accepted', position: nextPosition })
+        return
+      }
+      if (request.url === '/v1/memory/flush') {
+        flushCalls.push(body)
+        writeJson(response, 200, {
+          status: nextPosition ? 'processed' : 'idle',
+          previous_cursor: 0,
+          current_cursor: nextPosition,
+          high_watermark: nextPosition,
+          processed_source_count: nextPosition,
+          remaining_work: false,
+        })
+        return
+      }
+      writeJson(response, 404, { error: { code: 'not_found' } })
+    })
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const { port } = server.address() as AddressInfo
+      vi.stubEnv('POWERCONTEXT_PI_BASE_URL', `http://127.0.0.1:${port}`)
+      vi.stubEnv('POWERCONTEXT_PI_SCOPE_ID', 'project:handled-template')
+
+      const { handlers, commands } = installPlugin()
+      const notes: Array<{ message: string; level: 'info' | 'error' }> = []
+      const ctx = makeContext('session-handled-template', notes)
+      const pc = commands.get('pc')!
+      const onInput = handlers.get('input')!
+      const beforeStart = handlers.get('before_agent_start')!
+      const beforeCompact = handlers.get('session_before_compact')!
+
+      const proposalPrompt = 'What if we moved to Thursday?'
+
+      // 1. Capture is active; another input hook handles this sentence so no before_agent_start fires.
+      expect(await onInput({ type: 'input', text: proposalPrompt, source: 'rpc' }, ctx)).toEqual({ action: 'continue' })
+
+      // 2. Pause capture, then send /proposal (a prompt template expanding to the exact same sentence).
+      await pc('capture pause', ctx)
+      expect(await onInput({ type: 'input', text: '/proposal', source: 'rpc' }, ctx)).toEqual({ action: 'continue' })
+      await beforeStart({ prompt: proposalPrompt, systemPrompt: 'Base' }, ctx)
+
+      // 3. Also verify a subsequent identical direct prompt while paused is never captured.
+      expect(await onInput({ type: 'input', text: proposalPrompt, source: 'rpc' }, ctx)).toEqual({ action: 'continue' })
+      await beforeStart({ prompt: proposalPrompt, systemPrompt: 'Base' }, ctx)
+
+      // Neither paused turn may write a Source or enqueue a deferred flush.
+      await beforeCompact({ type: 'session_before_compact', reason: 'manual', signal: new AbortController().signal }, ctx)
+      expect(capturedSources).toEqual([])
+      expect(flushCalls).toEqual([])
+
+      // 4. Reverse case: handled input while paused must not block a later resumed template-expanded prompt.
+      expect(await onInput({ type: 'input', text: 'Friday is confirmed', source: 'rpc' }, ctx)).toEqual({ action: 'continue' })
+      await pc('capture resume', ctx)
+      expect(await onInput({ type: 'input', text: '/confirm', source: 'rpc' }, ctx)).toEqual({ action: 'continue' })
+      await beforeStart({ prompt: 'Friday is confirmed', systemPrompt: 'Base' }, ctx)
+
+      expect(capturedSources.map((record) => record.content)).toEqual(['Friday is confirmed'])
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 })

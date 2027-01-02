@@ -118,7 +118,7 @@ export default function powercontextPi(pi: ExtensionAPI): void {
     if (event.streamingBehavior !== undefined || ctx.isIdle?.() === false) {
       return { action: 'continue' }
     }
-    runtime.captureControl?.recordInput?.(ctx.sessionManager.getSessionId(), event.text)
+    runtime.captureControl?.recordInput?.(ctx.sessionManager.getSessionId())
     return { action: 'continue' }
   })
 
