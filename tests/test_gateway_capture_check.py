@@ -1048,3 +1048,121 @@ def test_cli_entrypoints_and_script_keep_config_untouched(
     assert proc.returncode == 0
     assert json.loads(proc.stdout) == payload
     assert env_file.read_bytes() == before_bytes
+
+
+def test_malformed_database_url_reports_invalid_configuration_without_echoing_input(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_proxy_env(monkeypatch)
+    malformed_db_url = "/var/lib/pc/core.db"
+    env_file = tmp_path / "malformed_db.env"
+    env_file.write_text(
+        "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=openai-chat:gpt-4o-mini\n"
+        f"POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL={GATEWAY_URL}\n"
+        f"POWERCONTEXT_SERVER_DATABASE_URL={malformed_db_url}\n",
+        encoding="utf-8",
+    )
+
+    result = check_gateway_capture_loop(
+        env_file=env_file,
+        gateway_endpoint=GATEWAY_URL,
+        gateway_capture="on",
+        debug=True,
+    )
+    assert result.finding == "invalid_configuration"
+    assert result.exit_code == 2
+    assert result.details.route_status == "invalid"
+    assert result.details.turn_header_status == "not_evaluated"
+    _assert_text_and_json_parity(result)
+    assert malformed_db_url not in result.format_text()
+    assert malformed_db_url not in result.format_json()
+
+    # Module main() in text mode
+    text_code = main([
+        "--env-file",
+        str(env_file),
+        "--gateway-endpoint",
+        GATEWAY_URL,
+        "--gateway-capture",
+        "on",
+    ])
+    text_captured = capsys.readouterr()
+    assert text_code == 2
+    assert "Finding: invalid_configuration" in text_captured.out
+    assert "Traceback" not in text_captured.out
+    assert "Traceback" not in text_captured.err
+    assert malformed_db_url not in text_captured.out
+    assert malformed_db_url not in text_captured.err
+
+    # Module main() in --json mode
+    json_code = main([
+        "--env-file",
+        str(env_file),
+        "--gateway-endpoint",
+        GATEWAY_URL,
+        "--gateway-capture",
+        "on",
+        "--json",
+    ])
+    json_captured = capsys.readouterr()
+    assert json_code == 2
+    payload = json.loads(json_captured.out)
+    assert payload["finding"] == "invalid_configuration"
+    assert payload["details"]["route_status"] == "invalid"
+    assert payload["details"]["turn_header_status"] == "not_evaluated"
+    assert "Traceback" not in json_captured.out
+    assert "Traceback" not in json_captured.err
+    assert malformed_db_url not in json_captured.out
+    assert malformed_db_url not in json_captured.err
+
+    # `pc server check-gateway-capture` Typer CLI in both text and --json modes
+    cli = create_cli([server_cli])
+    runner = CliRunner()
+    for extra_args, is_json in (([], False), (["--json"], True)):
+        cli_res = runner.invoke(
+            cli,
+            [
+                "server",
+                "check-gateway-capture",
+                "--env-file",
+                str(env_file),
+                "--gateway-endpoint",
+                GATEWAY_URL,
+                "--gateway-capture",
+                "on",
+                *extra_args,
+            ],
+        )
+        assert cli_res.exit_code == 2
+        assert cli_res.exception is None or isinstance(cli_res.exception, SystemExit)
+        if is_json:
+            assert json.loads(cli_res.stdout) == payload
+        else:
+            assert "Finding: invalid_configuration" in cli_res.stdout
+        assert "Traceback" not in cli_res.output
+        assert malformed_db_url not in cli_res.output
+
+    # Standalone script invocation in --json mode
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--env-file",
+            str(env_file),
+            "--gateway-endpoint",
+            GATEWAY_URL,
+            "--gateway-capture",
+            "on",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert json.loads(proc.stdout) == payload
+    assert proc.stderr == ""
+    assert malformed_db_url not in proc.stdout
+    assert malformed_db_url not in proc.stderr

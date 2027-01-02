@@ -28,6 +28,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import SecretStr, ValidationError
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
 from powercontext.env_file import EnvironmentFileError, read_environment_file
 from powercontext.server.configuration import ServerConfigurationError, server_settings_context
@@ -401,28 +402,33 @@ def _provider_fallback_base_url(model_name: str, env: Mapping[str, str]) -> str 
     return None
 
 
-def _summarize_configuration_error(error: ServerConfigurationError) -> str:
+_CONFIGURATION_ERROR_SUMMARIES: tuple[tuple[type[Exception], str], ...] = (
+    (FileNotFoundError, "The specified Core configuration file was not found."),
+    (PermissionError, "The specified Core configuration file could not be read due to permissions."),
+    (OSError, "The specified Core configuration file could not be read."),
+    (EnvironmentFileError, "The specified Core environment file contains invalid syntax."),
+    (ArgumentError, "Core configuration contains an invalid database URL."),
+    (SQLAlchemyError, "Core configuration validation failed for database settings."),
+)
+
+
+def _summarize_configuration_error(error: Exception) -> str:
     """Return a redacted summary of a Core configuration loading failure."""
 
-    cause = error.cause
-    if isinstance(cause, FileNotFoundError):
-        return "The specified Core configuration file was not found."
-    if isinstance(cause, PermissionError):
-        return "The specified Core configuration file could not be read due to permissions."
-    if isinstance(cause, OSError):
-        return "The specified Core configuration file could not be read."
-    if isinstance(cause, EnvironmentFileError):
-        return "The specified Core environment file contains invalid syntax."
+    cause = error.cause if isinstance(error, ServerConfigurationError) else error
     if isinstance(cause, ValidationError):
-        locations: list[str] = []
-        for problem in cause.errors():
-            loc = ".".join(str(part) for part in problem.get("loc", ()))
-            if loc and loc not in locations:
-                locations.append(loc)
+        locations = list(
+            dict.fromkeys(
+                loc for problem in cause.errors() if (loc := ".".join(str(part) for part in problem.get("loc", ())))
+            )
+        )
         if locations:
             field_list = ", ".join(locations[:5])
             return f"Core configuration validation failed for field(s): {field_list}."
         return "Core configuration validation failed."
+    for error_type, summary in _CONFIGURATION_ERROR_SUMMARIES:
+        if isinstance(cause, error_type):
+            return summary
     return "Core configuration could not be loaded."
 
 
@@ -753,7 +759,7 @@ def check_gateway_capture_loop(
                 settings.inference.generation_headers,
                 provider_env,
             )
-    except ServerConfigurationError as error:
+    except (ServerConfigurationError, SQLAlchemyError, ValidationError, ValueError) as error:
         return GatewayCaptureCheckResult(
             finding="invalid_configuration",
             reason=_summarize_configuration_error(error),
