@@ -20,6 +20,13 @@ const INBOUND_CONTEXT_MARKER = "⟦openclaw:ctx⟧";
 // triple-backtick spans like "```HEARTBEAT_OK``` is a marker" are not treated as fences.
 const FENCE_OPEN_RE = /^[ \t]*(?:(`{3,})[^`\n]*|(~{3,})[^\n]*)$/;
 
+// CommonMark indented code block line: at least 4 columns of indentation (4 spaces or a tab
+// within the first 4 columns) followed by non-whitespace content.
+const INDENTED_CODE_LINE_RE = /^(?: {4}| {0,3}\t).*\S/;
+
+const WEEKDAY_PATTERN =
+  "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)";
+
 const METADATA_FENCE_HEADER_RE = new RegExp(
   [
     "^[ \\t]*(?:Conversation info|Sender|Forwarded message context|Location|Structured object|",
@@ -58,8 +65,9 @@ const EXTERNAL_UNTRUSTED_CLOSE_RE =
   /^[ \t]*<<<END_EXTERNAL_UNTRUSTED_CONTENT(?:[ \t][^>\n]*)?>>>[ \t]*$/u;
 
 // Inline OpenClaw host timestamp prefix, e.g. "[Thu 2026-12-31 09:40 UTC] ".
-const HOST_TIMESTAMP_PREFIX_RE =
-  /^([ \t]*)\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|nesday|sday|urday)?,?[ \t]+)?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:[ \t]+(?:UTC|GMT(?:[+-]\d{1,2}(?::?\d{2})?)?|[A-Z]{2,5}|[A-Za-z_]+\/[A-Za-z0-9_+-]+|[+-]\d{2}:?\d{2}))?\][ \t]*/;
+const HOST_TIMESTAMP_PREFIX_RE = new RegExp(
+  `^([ \\t]*)\\[(?:${WEEKDAY_PATTERN},?[ \\t]+)?\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(?::\\d{2})?(?:[ \\t]+(?:UTC|GMT(?:[+-]\\d{1,2}(?::?\\d{2})?)?|[A-Z]{2,5}|[A-Za-z_]+\\/[A-Za-z0-9_+-]+|[+-]\\d{2}:?\\d{2}))?\\][ \\t]*`,
+);
 
 const OPERATIONAL_XML_TAGS = [
   "active_memory_plugin",
@@ -99,7 +107,7 @@ const CURRENT_TIME_LINE_RE = new RegExp(
   [
     "^[ \\t]*Current time:[ \\t]+(?:",
     "\\d{4}-\\d{2}-\\d{2}\\b",
-    "|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|nesday|sday|urday)?,?[ \\t]+(?:\\d{1,2}[ \\t]+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\b",
+    `|${WEEKDAY_PATTERN},?[ \\t]+(?:\\d{1,2}[ \\t]+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\b`,
     "|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[ \\t]+\\d{1,2}(?:st|nd|rd|th)?,?[ \\t]+\\d{4}\\b",
     "|\\d{1,2}:\\d{2}(?::\\d{2})?(?:[ \\t]*(?:AM|PM))?[ \\t]*(?:\\([^)\\n]+\\)|UTC|GMT|[A-Z]{2,5}|[+-]\\d{2}:?\\d{2})\\b",
     ")[^?\\n？]*$",
@@ -298,6 +306,30 @@ function findClosingLine(lines: readonly string[], openIndex: number, closeRe: R
 }
 
 /**
+ * Given `startIndex` pointing at a non-blank indented code line (4+ columns), returns the
+ * inclusive ending line index of the CommonMark indented code block (including internal
+ * blank lines, excluding trailing blank lines).
+ */
+function findIndentedCodeBlockEnd(lines: readonly string[], startIndex: number): number {
+  let endIndex = startIndex;
+  let cursor = startIndex + 1;
+  while (cursor < lines.length) {
+    const candidate = lines[cursor];
+    if (candidate.trim() === "") {
+      cursor += 1;
+      continue;
+    }
+    if (INDENTED_CODE_LINE_RE.test(candidate)) {
+      endIndex = cursor;
+      cursor += 1;
+      continue;
+    }
+    break;
+  }
+  return endIndex;
+}
+
+/**
  * Matches a complete PowerContext prepared-context block, optionally preceded by its
  * standard heading and trust-policy preamble.
  */
@@ -382,10 +414,15 @@ function matchOperationalBlockEnd(lines: readonly string[], index: number): numb
 type ClassifiedLine =
   | { kind: "removed" }
   | { kind: "code"; text: string }
+  | { kind: "indented-code"; text: string }
   | { kind: "kept"; text: string };
 
 function isRetainedContentLine(entry: ClassifiedLine): boolean {
-  return entry.kind === "code" || (entry.kind === "kept" && entry.text.trim() !== "");
+  return (
+    entry.kind === "code" ||
+    entry.kind === "indented-code" ||
+    (entry.kind === "kept" && entry.text.trim() !== "")
+  );
 }
 
 function stripHostTimestampPrefix(line: string): { text: string; stripped: boolean } {
@@ -453,18 +490,10 @@ function assembleFilteredLines(classified: readonly ClassifiedLine[]): string {
   return output.join("\n");
 }
 
-/**
- * Conservatively removes OpenClaw operational/system content before Source capture.
- * Returns `undefined` when the entire message is operational and should be skipped.
- */
-export function filterOpenClawSystemContent(rawText: string): string | undefined {
-  const normalized = rawText.replace(/\r\n?/gu, "\n");
-  const trimmedOriginal = normalized.trim();
-  if (!trimmedOriginal) {
-    return undefined;
-  }
-
-  const lines = normalized.split("\n");
+function classifyLines(
+  lines: readonly string[],
+  allowIndentedCode: boolean,
+): { classified: ClassifiedLine[]; modified: boolean } {
   const classified: ClassifiedLine[] = [];
   let modified = false;
   let activeQuoteEndLine = -1;
@@ -474,6 +503,19 @@ export function filterOpenClawSystemContent(rawText: string): string | undefined
 
     if (index <= activeQuoteEndLine) {
       classified.push({ kind: "kept", text: line });
+      continue;
+    }
+
+    if (
+      allowIndentedCode &&
+      INDENTED_CODE_LINE_RE.test(line) &&
+      (index === 0 || lines[index - 1].trim() === "")
+    ) {
+      const indentedEnd = findIndentedCodeBlockEnd(lines, index);
+      for (let i = index; i <= indentedEnd; i += 1) {
+        classified.push({ kind: "indented-code", text: lines[i] });
+      }
+      index = indentedEnd;
       continue;
     }
 
@@ -540,7 +582,41 @@ export function filterOpenClawSystemContent(rawText: string): string | undefined
     }
   }
 
-  if (!modified) {
+  return { classified, modified };
+}
+
+/**
+ * Conservatively removes OpenClaw operational/system content before Source capture.
+ * Returns `undefined` when the entire message is operational and should be skipped.
+ */
+export function filterOpenClawSystemContent(rawText: string): string | undefined {
+  const normalized = rawText.replace(/\r\n?/gu, "\n");
+  const trimmedOriginal = normalized.trim();
+  if (!trimmedOriginal) {
+    return undefined;
+  }
+
+  const lines = normalized.split("\n");
+  const { classified, modified } = classifyLines(lines, true);
+
+  const hasIndentedCode = classified.some((entry) => entry.kind === "indented-code");
+  const hasNonIndentedContent = classified.some(
+    (entry) => entry.kind === "code" || (entry.kind === "kept" && entry.text.trim() !== ""),
+  );
+  if (hasIndentedCode && !hasNonIndentedContent) {
+    // Standalone indented lines with no surrounding user prose: drop if purely operational.
+    const withoutIndentedCode = classifyLines(lines, false);
+    if (!withoutIndentedCode.classified.some(isRetainedContentLine)) {
+      return undefined;
+    }
+  }
+
+  const firstRetained = classified.find(isRetainedContentLine);
+  if (!firstRetained) {
+    return undefined;
+  }
+
+  if (!modified && firstRetained.kind === "kept") {
     return rawText.trim() || undefined;
   }
 

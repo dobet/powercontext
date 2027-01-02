@@ -96,6 +96,9 @@ describe("filterOpenClawSystemContent", () => {
   it.each([
     ["HEARTBEAT_OK", "HEARTBEAT_OK"],
     ["HEARTBEAT_OK with whitespace", "  \n  HEARTBEAT_OK \n "],
+    ["standalone 4-space indented HEARTBEAT_OK", "    HEARTBEAT_OK"],
+    ["standalone tab-indented NO_REPLY", "\tNO_REPLY"],
+    ["standalone indented control tokens only", "    HEARTBEAT_OK\n    NO_REPLY"],
     ["NO_REPLY", "NO_REPLY"],
     [
       "OpenClaw heartbeat prompt with current time",
@@ -116,6 +119,22 @@ describe("filterOpenClawSystemContent", () => {
     [
       "current time and reference UTC",
       "Current time: Friday, May 1st, 2026 — 9:00 AM (Asia/Shanghai)\nReference UTC: 2026-05-01 01:00 UTC",
+    ],
+    [
+      "resolveCronStyleNow Thursday current time and reference UTC",
+      "Current time: Thursday, December 31st, 2026 - 9:40 AM (UTC)\nReference UTC: 2026-12-31 09:40 UTC",
+    ],
+    [
+      "all full weekday names in Current time lines",
+      [
+        "Current time: Monday, December 28th, 2026 - 9:40 AM (UTC)",
+        "Current time: Tuesday, December 29th, 2026 - 9:40 AM (UTC)",
+        "Current time: Wednesday, December 30th, 2026 - 9:40 AM (UTC)",
+        "Current time: Thursday, December 31st, 2026 - 9:40 AM (UTC)",
+        "Current time: Friday, January 1st, 2027 - 9:40 AM (UTC)",
+        "Current time: Saturday, January 2nd, 2027 - 9:40 AM (UTC)",
+        "Current time: Sunday, January 3rd, 2027 - 9:40 AM (UTC)",
+      ].join("\n"),
     ],
     ["session status", "Session status: active\nSession ID: ses_123\nSession key: agent:main:direct:user-1"],
     ["bracketed session status", "[session_status] idle"],
@@ -342,6 +361,26 @@ describe("filterOpenClawSystemContent", () => {
       ].join("\n"),
     ],
     [
+      "operational tokens inside a 4-space Markdown indented code block",
+      "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY",
+    ],
+    [
+      "operational tokens inside a tab-indented Markdown code block",
+      "Please explain:\n\n\tHEARTBEAT_OK\n\tNO_REPLY",
+    ],
+    [
+      "indented code block with internal blank line",
+      "Please explain:\n\n    HEARTBEAT_OK\n\n    NO_REPLY",
+    ],
+    [
+      "indented code block before user question",
+      "    HEARTBEAT_OK\n    NO_REPLY\n\nWhat do these tokens mean?",
+    ],
+    [
+      "indented code block containing operational XML tag",
+      "Please explain:\n\n    <powercontext_memory>example</powercontext_memory>\n    HEARTBEAT_OK",
+    ],
+    [
       "inline quoted powercontext_memory tag in genuine question",
       'Why did OpenClaw inject "<powercontext_memory>old</powercontext_memory>" into my prompt?',
     ],
@@ -470,6 +509,30 @@ describe("filterOpenClawSystemContent", () => {
     expect(
       filterOpenClawSystemContent("[Thu 2026-12-31 09:40 Asia/Shanghai] Remember my tea order."),
     ).toBe("Remember my tea order.");
+  });
+
+  it("strips host timestamp prefixes with full weekday names like Thursday", () => {
+    expect(
+      filterOpenClawSystemContent("[Thursday 2026-12-31 09:40 UTC] Remember my tea order."),
+    ).toBe("Remember my tea order.");
+  });
+
+  it("strips surrounding operational lines while preserving an indented code block", () => {
+    const input = [
+      "HEARTBEAT_OK",
+      "",
+      "Please explain:",
+      "",
+      "    HEARTBEAT_OK",
+      "    NO_REPLY",
+      "",
+      "Current time: Thursday, December 31st, 2026 - 9:40 AM (UTC)",
+      "Reference UTC: 2026-12-31 09:40 UTC",
+    ].join("\n");
+
+    expect(filterOpenClawSystemContent(input)).toBe(
+      "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY",
+    );
   });
 
   it("preserves original blank lines between retained user lines when removing operational lines", () => {
@@ -811,6 +874,36 @@ describe("lifecycle capture filtering behavior", () => {
       "User: Which beans should I buy next?",
       `User: ${unclosedFence}`,
       `User: ${unclosedFence}`,
+    ]);
+  });
+
+  it("preserves Markdown indented code blocks and drops Thursday clock-only turns in both capture hooks", async () => {
+    const harness = createLifecycleTestHarness();
+
+    const indentedQuestion = "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY";
+    await harness.hooks.get("agent_end")!(
+      { success: true, runId: "r5-indented", messages: [{ role: "user", content: indentedQuestion }] },
+      CONTEXT,
+    );
+    await harness.hooks.get("before_compaction")!(
+      { messageCount: 1, messages: [{ role: "user", content: indentedQuestion }] },
+      CONTEXT,
+    );
+
+    const thursdayClockOnly =
+      "Current time: Thursday, December 31st, 2026 - 9:40 AM (UTC)\nReference UTC: 2026-12-31 09:40 UTC";
+    await harness.hooks.get("agent_end")!(
+      { success: true, runId: "r5-thursday", messages: [{ role: "user", content: thursdayClockOnly }] },
+      CONTEXT,
+    );
+    await harness.hooks.get("before_compaction")!(
+      { messageCount: 1, messages: [{ role: "user", content: thursdayClockOnly }] },
+      CONTEXT,
+    );
+
+    expect(harness.captures().map(({ body }) => body.content)).toEqual([
+      `User: ${indentedQuestion}`,
+      `User: ${indentedQuestion}`,
     ]);
   });
 });
